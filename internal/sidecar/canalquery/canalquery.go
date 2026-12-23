@@ -1,11 +1,15 @@
 // Package canalquery is the canal-query sidecar, the SQL execution engine: its
-// supervisor, which spawns one (anfra-canal's query service, see anfracanal)
-// or connects to an external one, and its client.
+// supervisor, which spawns one (anfra-canal's query service, see anfracanal),
+// and starts it again if it has exited, or connects to an external one, and its
+// client.
 package canalquery
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
+	"sync"
 
 	"github.com/holistics/anfra/internal/sidecar"
 	"github.com/holistics/anfra/internal/sidecar/anfracanal"
@@ -26,8 +30,11 @@ const EnvPrefix = "ANFRA_CANAL_QUERY_ENV_"
 type Sidecar struct {
 	cfg        sidecar.Config
 	socketPath string
-	proc       *sidecar.Process
 	client     *Client
+
+	mu     sync.Mutex // guards proc and closed once Start has returned
+	proc   *sidecar.Process
+	closed bool
 }
 
 // New is canal-query's supervisor, not yet started.
@@ -51,13 +58,49 @@ func (c *Sidecar) Start(ctx context.Context) error {
 		return nil
 	}
 
-	cmd, err := anfracanal.Query.Command()
-	if err != nil {
-		return fmt.Errorf("resolve canal-query binary: %w", err)
-	}
+	var err error
 	c.socketPath, err = sidecar.SocketPath(Name)
 	if err != nil {
 		return err
+	}
+	if err := c.spawn(ctx); err != nil {
+		c.Close(ctx)
+		return err
+	}
+	c.client = NewClientUnix(c.socketPath, c.cfg.EnablePooling)
+	c.client.revive = c.revive
+	c.cfg.Wrap(Name, c.client.http)
+	return nil
+}
+
+// revive starts canal-query again if it has exited, such as one the kernel's
+// out-of-memory killer took. The client runs it before each call, so a
+// canal-query that won't start is tried again at the next one. Close ends this.
+func (c *Sidecar) revive(ctx context.Context) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	// A caller that gave up while it waited for another's restart starts none.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if c.closed {
+		return nil
+	}
+	select {
+	case <-c.proc.Done():
+	default:
+		return nil
+	}
+	_ = os.Remove(c.socketPath) // one the exited canal-query left
+	// The new one serves every later call, so a caller giving up doesn't stop it.
+	return c.spawn(context.WithoutCancel(ctx))
+}
+
+// spawn starts canal-query on the socket and waits until it's healthy.
+func (c *Sidecar) spawn(ctx context.Context) error {
+	cmd, err := anfracanal.Query.Command()
+	if err != nil {
+		return fmt.Errorf("resolve canal-query binary: %w", err)
 	}
 
 	proc, err := sidecar.StartProcess(ctx, sidecar.ProcSpec{
@@ -85,16 +128,37 @@ func (c *Sidecar) Start(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	c.proc = proc
-	c.client = NewClientUnix(c.socketPath, c.cfg.EnablePooling)
-
-	if err := c.client.WaitReady(ctx); err != nil {
-		c.Close(ctx)
+	if err := waitReady(ctx, c.socketPath, proc.Done()); err != nil {
+		proc.Close(ctx)
 		return err
 	}
-	c.cfg.Wrap(Name, c.client.http)
-	c.proc.Logger().InfoContext(ctx, "Sidecar ready", logkit.EventKey, sidecar.EventReady, "name", Name, "socket", c.socketPath)
+	c.proc = proc
+	proc.Logger().InfoContext(ctx, "Sidecar ready", logkit.EventKey, sidecar.EventReady, "name", Name, "socket", c.socketPath)
 	return nil
+}
+
+// waitReady is Client.WaitReady for a spawned canal-query, giving up when exited
+// closes: it failed to start, and its output, in the log, says why.
+func waitReady(ctx context.Context, socket string, exited <-chan struct{}) error {
+	wctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		select {
+		case <-exited:
+			cancel()
+		case <-wctx.Done():
+		}
+	}()
+	// A client of its own, so that polling isn't traced.
+	err := NewClientUnix(socket, false).WaitReady(wctx)
+	if err != nil {
+		select {
+		case <-exited:
+			return errors.New("canal-query exited as it started")
+		default:
+		}
+	}
+	return err
 }
 
 // Client returns the query client for the spawned canal-query.
@@ -106,6 +170,9 @@ func (c *Sidecar) Client() *Client { return c.client }
 // ctx carries the trace its log record joins; it is not for cancellation
 // (sidecar.Process.Close).
 func (c *Sidecar) Close(ctx context.Context) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.closed = true
 	if c.proc != nil {
 		c.proc.Close(ctx)
 	}
