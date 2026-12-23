@@ -76,7 +76,22 @@ func (c *Sidecar) Start(ctx context.Context) error {
 // revive starts canal-query again if it has exited, such as one the kernel's
 // out-of-memory killer took. The client runs it before each call, so a
 // canal-query that won't start is tried again at the next one. Close ends this.
+//
+// A caller that gives up returns at once, whether the restart it waits for is
+// its own or another's. That restart goes on, for later calls.
 func (c *Sidecar) revive(ctx context.Context) error {
+	done := make(chan error, 1)
+	go func() { done <- c.restartIfExited(ctx) }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// restartIfExited is revive's check and restart, one at a time.
+func (c *Sidecar) restartIfExited(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	// A caller that gave up while it waited for another's restart starts none.

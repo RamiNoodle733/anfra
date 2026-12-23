@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,6 +29,9 @@ const serveFake = "CANALQUERY_TEST_SERVE_FAKE"
 // exitAtOnce makes that fake exit as it starts.
 const exitAtOnce = "CANALQUERY_TEST_EXIT_AT_ONCE"
 
+// startWhen makes that fake start only once the file it names exists.
+const startWhen = "CANALQUERY_TEST_START_WHEN"
+
 func TestMain(m *testing.M) {
 	if os.Getenv(serveFake) != "" {
 		os.Exit(fakeCanalQuery())
@@ -40,6 +44,14 @@ func TestMain(m *testing.M) {
 func fakeCanalQuery() int {
 	if os.Getenv(exitAtOnce) != "" {
 		return 1
+	}
+	if file := os.Getenv(startWhen); file != "" {
+		for {
+			if _, err := os.Stat(file); err == nil { //nolint:gosec // G703: the test names the file
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 	}
 	l, err := net.Listen("unix", os.Getenv("SOCKET"))
 	if err != nil {
@@ -178,6 +190,36 @@ func TestRestartsOnce(t *testing.T) {
 		})
 	}
 	wg.Wait()
+	if n := spawned.Load(); n != 1 {
+		t.Errorf("started %d canal-queries, want 1", n)
+	}
+}
+
+// A caller that gives up doesn't wait for the restart, its own or another's, and
+// doesn't stop it.
+func TestGivingUpOnARestart(t *testing.T) {
+	c := startFake(t)
+	kill(t, c)
+	var spawned atomic.Int32
+	c.cfg.Logger = slog.New(countSpawns{slog.DiscardHandler, &spawned})
+	file := filepath.Join(t.TempDir(), "start")
+	t.Setenv(startWhen, file)
+	for _, whose := range []string{"its own", "another's"} {
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		start := time.Now()
+		err := c.Client().Health(ctx)
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 5*time.Second {
+			t.Errorf("giving up on %s restart: %v after %s, want its deadline, at once", whose, err, time.Since(start))
+		}
+	}
+
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Client().Health(context.Background()); err != nil {
+		t.Fatalf("Health once it has started: %v", err)
+	}
 	if n := spawned.Load(); n != 1 {
 		t.Errorf("started %d canal-queries, want 1", n)
 	}
