@@ -110,7 +110,7 @@ func startFake(t *testing.T) *Sidecar {
 	t.Setenv(serveFake, "1")
 	t.Setenv(anfracanal.BinEnv, "")
 	t.Setenv(anfracanal.Query.BinEnv, bin)
-	c := New(sidecar.Config{})
+	c := New(sidecar.Config{}, Config{})
 	if err := c.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -180,7 +180,7 @@ func TestRestartsOnce(t *testing.T) {
 	c := startFake(t)
 	kill(t, c)
 	var spawned atomic.Int32
-	c.cfg.Logger = slog.New(countSpawns{slog.DiscardHandler, &spawned})
+	c.shared.Logger = slog.New(countSpawns{slog.DiscardHandler, &spawned})
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Go(func() {
@@ -201,7 +201,7 @@ func TestGivingUpOnARestart(t *testing.T) {
 	c := startFake(t)
 	kill(t, c)
 	var spawned atomic.Int32
-	c.cfg.Logger = slog.New(countSpawns{slog.DiscardHandler, &spawned})
+	c.shared.Logger = slog.New(countSpawns{slog.DiscardHandler, &spawned})
 	file := filepath.Join(t.TempDir(), "start")
 	t.Setenv(startWhen, file)
 	for _, whose := range []string{"its own", "another's"} {
